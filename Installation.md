@@ -1,87 +1,135 @@
 # Installation
 
-Use a dedicated Linux VM with systemd, working administrator access, adequate disk space, and provider-console access for recovery. Capture volume depends on traffic; there is no universal storage requirement. For a non-invasive trial, use [Getting started](Getting-Started).
+Install ShardLure on a dedicated Linux VM with systemd, root access, and provider-console access for recovery. For a trial that changes nothing on the host, use [Getting started](Getting-Started). To move an existing v2.7.x host to v2.8.0, use [Upgrading](Upgrading), not an installer.
 
-## Choose the correct installer
+## Requirements
 
-ShardLure has two installation workflows with different default ports.
+- Linux with systemd; the Python wrapper supports apt, dnf/yum, and pacman hosts.
+- `python3` (standard library only). Both installers use it for ownership and safety checks, including `install.sh --no-cowrie`.
+- A data directory on **ext4, XFS, Btrfs, tmpfs, or overlayfs**. On other filesystems (ZFS, F2FS, network filesystems) capture, backups, and readiness report an unsupported-filesystem error, and retention stops at the first evidence file it cannot delete safely.
+- Release binaries exist for Linux `amd64`, `arm64`, and `armv7` (`uname -m`: `x86_64` is amd64, `aarch64` is arm64, `armv7l` is armv7).
 
-| Workflow | Binary source | Honeypot SSH | Administrative SSH | Purpose |
-| --- | --- | --- | --- | --- |
-| `scripts/shardlure.py run` | Builds checked-out source | 22 | Moves to 2222 by default | Interactive VPS bootstrap and persona setup |
-| `scripts/install.sh` | Downloads a GitHub release | 2222 | Remains on 22 by default | Release-binary installation without a Go build |
+## Choose an installer
 
-Both default to dashboard port 8080. Read the prompts and inspect actual service configuration; these are defaults, not a description of every existing deployment.
+The two installers have **inverted port defaults**.
 
-**Do not use a full installer as a routine upgrade command on an existing collection host.** It can change service definitions, ownership, Cowrie configuration, firewall rules, or SSH. Follow [Operations and backups](Operations-and-Backups).
+| | `scripts/shardlure.py run` | `scripts/install.sh` |
+| --- | --- | --- |
+| Binary | Builds from the checked-out source (installs Go) | Downloads a release binary, verified against `SHA256SUMS` |
+| Honeypot (Cowrie) | **22** | **2222** |
+| Administrative SSH | Moved to **2222**, key-only | Stays on **22**; sshd is not changed |
+| Dashboard | 8080 | 8080 |
+| Extras | Interactive prompts, admin-IP detection, SSH key setup, stealth persona, bait files | Non-interactive flags |
 
-## Source-based VPS setup
+Both bind the dashboard to `127.0.0.1` or, when Tailscale is present, to the Tailscale address (`--tailscale`). Neither opens the dashboard to the internet.
 
-This deliberately selects the unreleased snapshot documented by the Wiki:
+## What the installers refuse, and why
+
+A full installer run rewrites units, accounts, and permissions, so both installers refuse anything they cannot prove is safe:
+
+- **Active services.** Stop `shardlure-live` and `cowrie` and take a verified backup before any installer maintenance.
+- **Installations they did not create**, including every install made before v2.8.0 (`legacy nonempty data has no installation provenance`). Upgrade those by binary swap: see [Upgrading](Upgrading).
+- **Hand-edited administrative files.** Units and other managed files are recorded by checksum; a customized one is preserved and the run refuses. Put local changes in systemd drop-ins (below).
+- **Conflicting or ambiguous service accounts** (`shardlure`, `cowrie`).
+- **Unsafe data directories**: system or home directories, symlinks, hardlinks, special files, foreign-owned entries, or nested mounts in service data.
+- **A different Cowrie checkout.** Cowrie is pinned to the commit in `install/cowrie.commit`; an existing checkout at another commit is refused rather than fetched, reset, or deleted.
+
+Existing configurations and Cowrie checkouts are preserved. Do not work around a refusal by deleting installer records or data.
+
+## Option A: source build with `shardlure.py`
 
 ```bash
-git clone --branch fix/reliability https://github.com/hett-patell/ShardLure.git
+git clone --branch v2.8.0 https://github.com/hett-patell/ShardLure.git
 cd ShardLure
-git checkout --detach e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d
 sudo python3 scripts/shardlure.py run
 ```
 
-The wrapper guides dependency installation, port choices, admin-IP exclusions, key-based access, SSH migration, Cowrie installation, persona/bait setup, a Go build, configuration, and services.
+The wrapper asks you to confirm, installs dependencies, then prompts for three ports (defaults: honeypot `22`, admin SSH `2222`, dashboard `8080`; all must differ). It then:
 
-Keep the original SSH connection open. At the verification gate, open a **second terminal** and test the chosen administrative port:
+1. Adds your Tailscale IP and current SSH client IP to `admin_ips`, plus any extras you enter.
+2. Checks for an SSH key and lets you paste a public key if none is installed. With no key it aborts before touching sshd.
+3. Moves real SSH to the admin port via `/etc/ssh/sshd_config.d/99-shardlure-admin.conf` (key-only, no root password login). The original config is backed up to `/etc/ssh/sshd_config.shardlure-bak`, and the new policy is checked with `sshd -T` for your client address. From a local console, set `SHARDLURE_ADMIN_SSH_FROM=<your client IP>` or it refuses to move SSH.
+4. Stops at a verify gate: in a **second terminal**, confirm a fresh login on the admin port, then type `yes` (or `abort` to restore the previous SSH configuration).
+5. Creates the `cowrie` user, installs Cowrie into `/var/lib/shardlure/cowrie`, applies the persona, regenerates host keys, and plants bait files.
+6. Builds `/usr/local/bin/shardlure`, writes `/var/lib/shardlure/shardlure.yaml`, and opens the honeypot and admin ports in `ufw` (only if `ufw` is already active; the dashboard is allowed on the Tailscale interface only).
+7. Installs and starts `cowrie.service` and `shardlure-live.service`.
+
+Verify from a second terminal before closing your original session:
 
 ```bash
-ssh -p 2222 operator@your-vps
+ssh -p 2222 user@your-vps        # your chosen admin port
 ```
 
-Use your actual username and chosen port. Confirm access before proceeding or closing the original session. Account for cloud security groups as well as the host firewall.
+Also allow the admin port in any cloud security group.
 
-The reliability snapshot uses the tested Cowrie revision in `install/cowrie.commit`. It rejects incompatible existing checkouts instead of silently switching a customized honeypot to a different revision. Do not force through a failed compatibility check or reset a dirty Cowrie tree.
+Other wrapper commands:
 
-## Release-binary installation
+```bash
+sudo python3 scripts/shardlure.py finish      # resume after an interrupted run (not read-only)
+sudo python3 scripts/shardlure.py status
+sudo python3 scripts/shardlure.py start       # or: stop
+sudo python3 scripts/shardlure.py plant-bait
+sudo python3 scripts/shardlure.py uninstall [--purge]
+```
 
-The release checked on September 21, 2026 was `v2.7.0`. Its assets include Linux `amd64`, `arm64`, and `armv7` binaries plus `SHA256SUMS`.
+`sudo ./shardlure run` on a built binary execs into `scripts/shardlure.py run`.
 
-Get the installer from the **same release tag** as the binary, inspect it, and select that release explicitly:
+## Option B: release binary with `install.sh`
+
+Fetch the installer from the same tag as the release, inspect it, and pin the tag:
 
 ```bash
 curl -fL -o shardlure-install.sh \
-  https://raw.githubusercontent.com/hett-patell/ShardLure/v2.7.0/scripts/install.sh
+  https://raw.githubusercontent.com/hett-patell/ShardLure/v2.8.0/scripts/install.sh
 less shardlure-install.sh
-sudo bash shardlure-install.sh --tag v2.7.0 --honeypot-port 2222 --dash-port 8080
+sudo bash shardlure-install.sh --tag v2.8.0
 ```
 
-These binaries do not include subsequent reliability-branch fixes. Do not combine a development installer with arbitrary old release assets: the installer may expect version-specific checksums, scripts, or Cowrie pins.
+Options:
 
-Check `uname -m` before manual installation: `aarch64` normally uses ARM64, and `x86_64` uses AMD64. Verify the binary against the release's `SHA256SUMS` and run its side-effect-free `version` command before replacing a service executable.
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--tag TAG` | latest release (GitHub API) | Release to install |
+| `--honeypot-port N` | `2222` | Cowrie listener |
+| `--dash-port N` | `8080` | Dashboard port |
+| `--data-dir DIR` | `/var/lib/shardlure` | Data directory |
+| `--no-cowrie` | Cowrie installed | Skip Cowrie |
+| `--cowrie-branch REF` | release pin | Override the Cowrie commit (must resolve to exactly one commit) |
+| `--token TOKEN` | none | Dashboard token (`SHARDLURE_DASH_TOKEN`) |
+
+Unknown options are fatal. Before changing anything, the installer verifies the binary and `installer_safety.py` against the release's `SHA256SUMS`; a missing or mismatched checksum stops the install. It does not move sshd, so choose a honeypot port sshd is not already using.
+
+## Secrets and local changes: use drop-ins
+
+Never edit `shardlure-live.service` directly: the installers record the units they write, and an edited unit makes every later `finish` or installer run refuse. Use a drop-in, which the installers never modify and which survives upgrades:
+
+```bash
+sudo systemctl edit shardlure-live
+# add:
+#   [Service]
+#   Environment=SHARDLURE_DASH_TOKEN=your-long-random-token
+sudo systemctl restart shardlure-live
+```
+
+Provider API keys can go in the same drop-in or in the dashboard Settings panel. See [Configuration](Configuration).
 
 ## Verify the installation
 
 ```bash
 shardlure version
-sudo systemctl status cowrie.service shardlure-live.service --no-pager
-sudo systemctl cat shardlure-live.service
-sudo journalctl -u shardlure-live.service -n 80 --no-pager
-sudo ss -ltnp
+sudo systemctl status cowrie shardlure-live --no-pager
+sudo journalctl -u shardlure-live -n 80 --no-pager
+curl http://127.0.0.1:8080/readyz
 ```
 
-Check service state **and** an actual dashboard response. Live startup performs initial ingestion before the HTTP listener appears; `active` alone is not readiness.
+`active` is not the same as ready: the dashboard answers `503 starting` until the initial journal seed finishes. `/readyz` answers loopback callers only; for a Tailscale-only bind use `curl --interface 127.0.0.1 http://<tailscale-ip>:8080/readyz`.
 
-For a loopback listener, use an SSH tunnel:
+Reach a loopback dashboard through an SSH tunnel (use the admin port):
 
 ```bash
-ssh -N -L 8080:127.0.0.1:8080 -p 2222 operator@your-vps
+ssh -N -L 8080:127.0.0.1:8080 -p 2222 user@your-vps
 ```
 
-For a Tailscale-only listener, use that private address directly or forward to the **actual Tailscale listener address**, not `127.0.0.1`. Do not expose the dashboard publicly to bypass a connection error.
+For a Tailscale bind, browse to `http://<tailscale-ip>:8080`. Open pages with `?token=...`; API calls take `Authorization: Bearer ...`. Without a token the server refuses to bind a public address. Do not expose the dashboard publicly to work around a connection problem.
 
-## Interrupted setup
-
-```bash
-sudo python3 scripts/shardlure.py status
-sudo python3 scripts/shardlure.py finish
-```
-
-Inspect what was already changed before using `finish`; it completes setup and is not a read-only health check.
-
-Sources: [Python wrapper](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/scripts/shardlure.py), [release installer](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/scripts/install.sh), [releases](https://github.com/hett-patell/ShardLure/releases).
+To remove ShardLure, use the wrapper's `uninstall` (above). It restores SSH first and keeps data unless `--purge` is given.

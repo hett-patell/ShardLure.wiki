@@ -1,76 +1,97 @@
 # Architecture
 
-ShardLure is a Go application with a separate Python Cowrie honeypot and Python/shell installation tooling. Cowrie and ShardLure are separate systemd services; their collection contract is the JSON log file, not an in-process API.
+ShardLure is one Go binary (module `github.com/networkshard/shardlure`, Go 1.27) plus a separate Cowrie SSH honeypot process and Python/shell installer tooling. ShardLure and Cowrie run as separate systemd units with no IPC: the only contract between them is Cowrie's JSON log on disk (`$DATA_DIR/cowrie/var/log/cowrie/cowrie.json`). `shardlure-live.service` has `Wants=cowrie.service`.
 
 ```text
-Cowrie SSH listener -> JSON logs --+
-                                  +-> parsing -> actor clustering -> SQLite
-OpenSSH journald -----------------+                                 |
-                                                                    +-> web dashboard / TUI
-Cowrie downloads and TTY -> evidence capture -------------------------+
-                                                                    +-> enrichment cache
-                                                                    +-> vetted, explicit sharing
+Cowrie SSH -> cowrie.json ---+
+                             +-> ingest -> []Event -> cluster -> Actor -> SQLite -> web dashboard / TUI
+journald sshd lines ---------+                                              +-> enrichment (inbound IP reputation)
+                                                                            +-> share / report (outbound, manual)
+Cowrie downloads + TTY logs -> capture -> evidence/ (quarantine, cowrie, cowrie-tty, meta)
 ```
 
 ## Main components
 
-| Component | Responsibility |
+| Package | Responsibility |
 | --- | --- |
-| `cmd/shardlure` | Command dispatch, configuration, lifecycle, live-mode orchestration |
-| `pkg/models` | Shared event/actor vocabulary |
-| `internal/ingest/cowrie` | JSON parsing, incremental offsets, rotations, session/HASSH binding |
-| `internal/ingest/journal` | Journal parsing, deduplicated ingestion, live follow |
-| `internal/actor` | Identity grouping, behavioral playbooks, evidence scoring |
-| `internal/store` | SQLite schema, serialized writes, indexed reads, ledgers, backfills, retention |
-| `internal/capture` | Capture discovery, safe fetching, retries, evidence archiving |
-| `internal/intel` | Provider clients, eligibility gates, sharing/reporting workflows |
-| `internal/settings` | Durable settings plus the running process's synchronized view |
-| `internal/web` | HTTP routes, authentication, query caches, embedded dashboard assets |
-| `tui` | Forensic terminal interface |
-| `scripts` and `install/persona` | Installers, deployment/check scripts, Cowrie compatibility patches |
+| `cmd/shardlure` | Subcommand dispatch, config, live-mode runtime and lifecycle |
+| `pkg/models` | Shared vocabulary (`Event`, `Actor`, `AggregatedActor`, `IPStat`, kind/source constants) so `store` and `actor` avoid an import cycle |
+| `internal/ingest/cowrie`, `internal/ingest/journal` | Parsing, full-replace and incremental append ingest, live follow |
+| `internal/actor` | Clustering, playbook labels, `ProbeScore`, confidence tiers |
+| `internal/store` | SQLite schema, migrations, serialized writes, bounded reads, ledgers, retention, backfills |
+| `internal/capture` | URL extraction, SSRF-hardened quarantine fetch, Cowrie download/TTY archiving, retries |
+| `internal/intel/*` | Enrichment providers, VirusTotal hash lookup, sharing/reporting clients and their `Vet` gates, STIX export |
+| `internal/settings` | Keystore: DB value, then `SHARDLURE_*` env var, read live |
+| `internal/web` | HTTP routes, auth, query caches, embedded dashboards |
+| `internal/observability` | Process health `Monitor` behind `/healthz`, `/readyz`, `/metrics` |
+| `internal/safefile`, `internal/backup` | Descriptor-pinned file I/O; backup create/verify/restore |
+| `tui` | Forensic terminal UI (`shardlure dashboard`) |
 
-## Identity and ingestion
+## Ingest
 
-Journal actors are keyed as `journal:<source-ip>`. Cowrie uses `cowrie:<hassh>`, falling back to an IP when no fingerprint is available. Admin IPs/CIDRs are excluded from clustering.
+Both sources parse text into events, assign actor IDs and persist. Each supports full replace (`--replace`) and incremental, deduplicated append (used by the live daemon).
 
-Incremental Cowrie ingestion records an inode, consumed byte offset, and a short-file-head signature. This detects ordinary rotation, truncation, and copy-truncate replacement without rereading the entire file every tick. Unsupported or oversized lines must not permanently wedge the cursor.
+- **Incremental Cowrie ingest is O(new bytes).** It stores inode, consumed byte offset and a SHA-256 of the file's first 512 bytes. Rotation is detected by inode change, truncation (size below offset) and head-signature change (copytruncate). The offset advances only by bytes actually consumed. A bounded line reader skips (but consumes) oversized attacker lines instead of wedging.
+- **HASSH stamping.** Cowrie emits HASSH only on `cowrie.client.kex`, which is not persisted. Ingest records session-to-HASSH bindings as a side channel and back-fills them onto the session's events, so Cowrie actors cluster by fingerprint rather than IP.
+- On startup the live daemon seeds history: the last 30 days of journald sshd lines (unless `--no-journal`), rotated Cowrie logs, the current Cowrie log, then one capture pass.
 
-HASSH is collected from key-exchange events and associated with session events separately. Actor aggregates are folded from new evidence; event-mix flags avoid repeatedly rescanning a complete actor history.
+## Actors
 
-Deduplication must handle both historical trimmed timestamps and newer fixed-width UTC representations. The reliability fixes keep paired representations in the same query chunk during concurrent backfill.
+An actor is a clustered attacker identity, not one row per IP:
 
-## Live lifecycle
+- `journal:<src_ip>`: journald actors cluster by IP; their attempted-username mix is their profile.
+- `cowrie:<hassh>`: Cowrie actors cluster by HASSH, so one fingerprint across several IPs is one actor. Falls back to `cowrie:<src_ip>` without a HASSH.
+- **Admin IPs and CIDRs** (for example Tailscale `100.64.0.0/10`) are excluded from all clustering.
+- Playbooks (`fast_dictionary_spray`, `crypto_target`, `handshake_scan`, `scanner_tool`, ...) come from username taste and attempt rate. `ProbeScore` (0-100) and `Confidence` tiers drive sorting and report vetting.
+- A persisted event-mix bitmask (`actors.flags`) lets ingest fold new events into the stored aggregate instead of rescanning each actor's history. `shardlure reclassify cowrie` re-derives playbooks from stored aggregates.
 
-After initial history ingestion and capture, live mode runs the HTTP server alongside workers for:
+## Live daemon
 
-1. Journal follow, when enabled, with restart/backoff on failure.
-2. Periodic Cowrie append ingestion and capture, normally every 5 seconds.
-3. Retention at startup and every 24 hours.
-4. Artifact retries when capture and quarantine fetching are enabled.
-5. Bounded artifact-provenance and event-timestamp backfills.
+`shardlure live` (see `cmd/shardlure/runtime.go`) opens one store and one keystore, starts the web listener, seeds history once the listener is bound, then runs these workers until a signal cancels the root context:
 
-Shutdown cancels work and coordinates handlers/workers before shared resources close. `web` omits live collection but still opens/migrates the store and runs backfills.
+| Worker | Runs in | What it does |
+| --- | --- | --- |
+| Backfills | `web` and `live` | Bounded, cursor-driven repairs: artifact provenance/timestamps, legacy event timestamps into `events.ts_unix_ns`, then submission-ledger time keys |
+| Journal summaries | `web` and `live` | Advances pending journal-actor summary derivation in small batches |
+| Cowrie ingest | `live` | Every `--interval` (default 5s): append-ingest `cowrie.json`, then a capture pass (command URL extraction and quarantine fetch, Cowrie source discovery) |
+| File capture | `live`, capture enabled | Works the durable file-capture job queue (fenced leases) so every Cowrie download and TTY log is archived into evidence |
+| Artifact retry | `live`, capture + `quarantine_fetch` enabled | Retries failed quarantine fetches with lease-based claiming and a 5-attempt budget |
+| Journal tail | `live`, unless `--no-journal` | `journalctl -f` follow with restart and a 5-minute catch-up after each stop |
+| Retention | `live` | At startup and every 24h: `MaintenancePurge` plus old source-file purge |
 
-## Storage and migrations
+The HTTP server additionally runs two samplers that refresh the health monitor. `shardlure web` serves a static database: it runs only the backfill and journal-summary workers, with no ingest, capture or retention.
 
-SQLite runs in WAL mode. An application write mutex serializes writes while a connection pool allows parallel readers. Database files are restricted to `0600`.
+## Lifecycle and health
 
-The documented snapshot reaches **schema v21**. Recent steps add session metadata, retry/lease state, actor flags, capture provenance, exact event nanoseconds, and a partial legacy-timestamp index. The migration version is not the application release version.
+- One `observability.Monitor` per process holds fixed, mutex-protected phase (`starting`, `serving`, `draining`) and per-worker state. Samplers refresh it every 5s with a 1s budget; readiness goes stale after 15s; expensive gauges refresh once a minute.
+- `/healthz`, `/readyz` and `/metrics` read only monitor snapshots. They follow the `/debug/*` access rule (see [Security](Security)).
+- Startup is cancellable: the signal context exists before config and store open, seeding waits for the listener, and application APIs return `503` with `Retry-After` while starting or draining. Every worker is joined before the store closes.
 
-Long-running backfills use bounded transactions and durable cursors. Provenance repair must preserve modern fetch outcomes and leases, and row repair plus cursor advancement must commit together. Malformed legacy values are not silently treated as valid timestamps.
+## Store
 
-Read paths merge indexed migrated timestamps with exact parsing over legacy rows. Large-window views cap materialized events and expose the uncapped total. Actor/source-scoped queries retain their selective index paths rather than forcing a global scan.
+- SQLite via `modernc.org/sqlite`, WAL mode, a pool of 8 connections so reads run in parallel.
+- **Writes are serialized by one application mutex (`writeMu`)**, not by a single-connection pool. Every writer (ingest, capture, retention, web) goes through it.
+- The database file is `chmod 0600`; it holds attacker passwords and settings.
+- **Migrations are a linear ladder v1 to v24**, each guarded and recorded in `schema_migrations`. Most steps are index tuning. The recent feature steps: v16 session side channels, v17 artifact retry state, v18 actor flags, v19 capture evidence timestamps and leases, v20 `events.ts_unix_ns`, v21 a partial index of unconverted timestamps, v22 canonical time keys for submission ledgers, v23 durable journal-summary state, v24 durable file-capture jobs. The schema version is not the release version.
+- v20 is schema-only during `Open`; legacy rows are converted afterwards by the backfill worker in bounded transactions, so startup never rewrites the events table.
+- Retention deletes events in 5000-row transactions, releasing the write lock between chunks, unlinks matching evidence (only under an explicitly configured evidence root), runs `PRAGMA optimize`, then removes orphan actors that have no surviving events, are past the cutoff and carry no operator annotations.
+- Windowed UI reads are capped (`EventsSinceCapped`, 200,000 newest events) and report the true total.
 
-## Capture and sharing boundaries
+## Web layer and caching
 
-Capture evidence distinguishes first observation, latest observation, fetch attempts, successful fetch time, and lease state. Retention follows observation recency; reporting freshness follows successful fetch provenance. These timestamps are not interchangeable.
+- Assets are embedded with `go:embed`: `index.html`, `intel.html`, `themes.css`, the vendored Cobe globe engine, vis-network (loaded on first use), brand assets and self-hosted fonts. The CSP allows only `'self'`.
+- Query caching lives in the web layer, tiered by how fast values change:
+  - live stats: 10s (event/actor counts, intent/playbook counts, 72h hourly by kind, Cowrie liveness)
+  - distributions: 1 minute (kind/source)
+  - lifetime aggregates: 5 minutes (unique IPs, countries, top IPs/users/commands, session count)
+  - HASSH coverage: 5 minutes (an all-history scan)
+  - dashboard extras: 10s (72h hourly counts, recent shell sessions)
+  - windowed events: 15s, single-flight, at most 4 cached windows
+- A tier that fails to refresh serves its last good value; only a tier that has never succeeded is an error. Degenerate lifetime values (such as an empty country list while geolocation fills in) expire on the 10s TTL instead of 5 minutes.
+- Geolocation is two-tier: a local MaxMind MMDB first, then optional ip-api.com HTTP for IPs the database cannot answer.
 
-Every outbound integration keeps its eligibility policy in one `Vet` gate used by both CLI and HTTP handlers. Durable submission ledgers prevent accidental repeat uploads/reports. Partial success remains recorded even if a later provider or ledger operation fails.
+## Outbound boundary
 
-## Dashboard performance
+Every outbound integration keeps its policy in a single `Vet` function that both the CLI and the dashboard call; hard rejects always beat accept signals, and candidate structs carry no host or session identifiers. Submission ledgers dedupe repeat uploads and are never purged. Nothing is shared on a timer. See [Threat Intelligence](Threat-Intelligence).
 
-Query caching belongs in the web layer. Frequently changing counters, distribution summaries, and lifetime aggregates use different refresh periods. Window-event caching is single-flight and bounded in entry count; failed refreshes can retain last-good results. Assets, fonts, and the globe engine are embedded in the executable.
-
-For contributor guidance and the rationale behind sensitive invariants, read [CLAUDE.md](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/CLAUDE.md), then inspect the implementation and tests. `AGENTS.md` delegates to that document rather than duplicating it.
-
-Sources: [main lifecycle](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/cmd/shardlure/main.go), [store](https://github.com/hett-patell/ShardLure/tree/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/store), [capture](https://github.com/hett-patell/ShardLure/tree/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/capture).
+For the rationale behind sensitive invariants, read [CLAUDE.md](https://github.com/hett-patell/ShardLure/blob/v2.8.0/CLAUDE.md) and the code comments; several guards that look removable are load-bearing.

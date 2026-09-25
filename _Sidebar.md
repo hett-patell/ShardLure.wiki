@@ -3,6 +3,7 @@
 - [Home](Home)
 - [Getting started](Getting-Started)
 - [Installation](Installation)
+- [Upgrading](Upgrading)
 - [Configuration](Configuration)
 
 **Use and operate**

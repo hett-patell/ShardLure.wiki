@@ -1,55 +1,63 @@
 # Security
 
-Run the honeypot only on infrastructure you administer and are authorized to operate. Treat hostile input, collected credentials, URLs, terminal recordings, and file uploads as untrusted evidence.
+Run the honeypot only on infrastructure you administer and are authorized to operate. Treat everything attackers send (credentials, commands, URLs, TTY recordings, uploaded files) as hostile, untrusted evidence.
 
-## Separate the three access surfaces
+## Three access surfaces
 
 - **Honeypot SSH:** the deliberately exposed Cowrie listener.
-- **Administrative SSH:** your real management access; preserve key-based access and verify port changes from a second terminal.
-- **Dashboard/API:** sensitive operational access; keep it on loopback or a controlled private network.
+- **Administrative SSH:** your real management access. Keep it key-only and verify port changes from a second terminal. See [Installation](Installation).
+- **Dashboard/API:** sensitive operational access. Keep it on loopback or Tailscale.
 
-A dashboard token is not transport encryption, and a different SSH port is not a security boundary. Apply appropriate network controls and protect the administrative account. Do not assume a honeypot can safely share a host with production secrets.
+A dashboard token is not transport encryption, and a different SSH port is not a security boundary. Do not run the honeypot on a host that holds production secrets.
 
-## Dashboard authentication
+## Dashboard exposure
 
-Configure `SHARDLURE_DASH_TOKEN` through the supported settings/environment mechanism. Saved database values take precedence over environment fallbacks.
+- Set `SHARDLURE_DASH_TOKEN` (Settings or environment; the database value wins). Comparison is constant-time.
+- Without a token, **startup refuses to bind** a public routable address, and also refuses a wildcard or unresolved address (`:8080`, `0.0.0.0`). Bind an explicit loopback or private address, or use `--tailscale`, which binds the host's `tailscale0` IPv4 address (100.64.0.0/10) and fails if there is none.
+- Without a token, anyone who can reach the listener can use the dashboard and API, including the credential wordlist export. Treat token-less mode as "local or tailnet only".
+- `/api/*` takes the token only in a header (`Authorization: Bearer ...` or `X-ShardLure-Token`), or the browser session cookie. Query tokens are never accepted on API or operational routes.
+- The page routes `/` and `/intel` accept `?token=` once: it sets an HttpOnly, `SameSite=Strict` session cookie (Secure when the request arrived over TLS) and redirects to the same path without the token. The redirect keeps only path and query and never leaves the origin, so an absolute-form request target or a `//` or `/\` path cannot send the browser off-site. The first request can still be logged by proxies or tooling, so prefer typing the token into Settings over sharing tokenized links.
+- Cookie-authenticated writes must be same-origin; cross-site cookie requests are refused.
+- Responses carry `nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and a `'self'`-only CSP.
 
-The documented snapshot supports:
+## Debug and operational endpoints
 
-- API credentials in `Authorization: Bearer …` or `X-ShardLure-Token` headers.
-- A page-only `?token=…` bootstrap on `/` or `/intel`, which sets a `shardlure_session` cookie and redirects to a URL without the token.
-- The valid session cookie on API requests, with same-origin protection for cookie-authenticated writes. Cross-site cookie requests are rejected.
-- No query-token authentication for `/api/*`.
+- `/debug/pprof/*` and `/debug/runtime`, and the ops endpoints `/healthz`, `/readyz`, `/metrics`, require either the dashboard token or, in token-less mode, a **loopback TCP peer**. A tailnet or LAN connection alone is not enough.
+- A trusted reverse proxy never counts as loopback for these routes.
 
-The session cookie is HttpOnly and SameSite=Strict. Its Secure flag depends on whether the server receives TLS. The bootstrap redirect removes the token from the destination URL, but the initial request may still be captured by proxies or tooling: do not claim token-in-URL use is inherently secret.
+## Reverse proxies
 
-Without a configured token, anyone who can reach an allowed private listener can access the ordinary dashboard/API. The reliability snapshot rejects unauthenticated public, wildcard, or unresolved-address binds. Use an explicit loopback/private IP or `--tailscale`, and restrict access even when a token is configured.
+- Proxy trust requires both `dashboard.public_origin` and `dashboard.trusted_proxies`; setting only one is a configuration error.
+- For a request from a trusted proxy, the `Host` must match `public_origin`. Forwarded headers (`X-Forwarded-*`, `Forwarded`) are never consulted and never grant trust.
+- **A trusted proxy never gets token-less access.** Open mode means "the caller is on this host", and a proxy connects on behalf of remote clients, so pages, APIs and ops endpoints answer `403` through a proxy until a token is set.
 
-## Debugging endpoints
+## Capture and outbound fetches
 
-`/debug/runtime` and `/debug/pprof/*` are more sensitive than ordinary status endpoints. In tokenless mode, they require a loopback TCP peer; a tailnet connection alone is insufficient. With authentication enabled, use explicit credentials. Do not expose profiles or command-line dumps publicly.
+- The quarantine fetcher (`SafeFetcher`) re-resolves DNS and validates the actual IP **at dial time**, closing the resolve-then-connect (DNS rebinding) gap. Private, reserved and admin addresses are refused.
+- Downloads are size-capped and time-limited. Content is **never executed**: it is hashed and stored under `evidence/` (directories `0700`, files `0600`).
+- Quarantine fetching is on by default. Set `capture.quarantine_fetch: false` if the service should never contact attacker-supplied URLs. Enrichment, VirusTotal, geolocation and sharing are separate outbound paths; disabling capture does not make the host offline.
+- Enrichment rejects private and reserved IPs before lookup. Outbound sharing is manual and gated; see [Threat Intelligence](Threat-Intelligence).
+- For geolocation, a local MaxMind MMDB avoids external lookups. The ip-api.com fallback is plain HTTP and discloses each queried IP; disable it for a zero-egress setup (see [Configuration](Configuration)).
 
-## Evidence and secret handling
+## Secrets and data at rest
 
-- ShardLure restricts its SQLite database to mode `0600`. Settings and captured credentials may still be plaintext inside it; file permissions are not encryption.
-- Protect evidence directories, database snapshots, config files, environment files, and archives. Backups need protection too.
-- Never execute captured payloads or pipe attacker commands into a shell.
-- Keep persona credentials and bait tokens fictitious. Do not put usable cloud keys or production configuration in bait files.
-- Preserve provenance and timestamps. Do not change capture times or delete ledgers to force a sharing decision.
-- Before exporting logs or posting an issue, remove dashboard/provider credentials, sensitive URLs, victim data, and internal deployment details.
+- Secrets are never logged or returned raw. The settings API masks values and reports only a db/env/unset source.
+- The SQLite database is `chmod 0600`. It holds attacker passwords and plaintext API keys: file permissions are not encryption, so protect backups, snapshots, config and environment files the same way.
+- `safefile` opens files through pinned descriptors (`openat2`, falling back to `openat` under systemd seccomp), rejects symlinks, hardlinks, mount crossings and writable-by-others ancestors, and publishes with no-replace renames and `fsync`.
+- Retention deletes evidence only under an explicitly configured evidence root; a path read from the database alone never grants delete authority.
+- Backup restore only targets a directory that does not exist yet and writes a capture/retention-disabled recovery config. See [Operations and Backups](Operations-and-Backups).
+- Keep persona credentials and bait files fictitious. Never place usable cloud keys or real configuration in bait.
 
-The SFTP permissions fix normalizes finalized Cowrie captures to `0640`, including retained duplicate destinations. Access is intended through the Cowrie group, not world-readable permissions. See [Reliability notes](Reliability-Notes).
+## Cowrie stealth patches
 
-## Outbound traffic and isolation
+- Cowrie is installed from a pinned upstream commit (`install/cowrie.commit`). The installer applies ShardLure's patch set from `install/persona/patches` via `install/persona/apply-patches.py`, plus the persona (honeyfs, command outputs, user database, generated time-dependent files).
+- The patches make Cowrie harder to fingerprint and fix capture behaviour, including SFTP uploads finalised as `0640` so evidence is readable through the Cowrie group rather than world-readable.
+- CI's `scripts/check-cowrie-patches.sh` checks out the pinned commit and verifies the exact patch set applies cleanly, refuses drifted or partially patched sources, and is idempotent. Patch changes to a running box must be applied individually; a full installer rerun is not the upgrade path (see [Upgrading](Upgrading)).
 
-The capture fetcher rejects unsafe destinations, validates resolved IPs at connection time, caps downloads, and does not execute their contents. These controls reduce risk; they are not a substitute for host isolation and egress policy.
+## Before sharing logs or opening issues
 
-The code defaults enable quarantine fetching. Disable `capture.quarantine_fetch` if you do not want the service to contact attacker-supplied URLs. Review enrichment providers and sharing separately: disabling capture is not a global network-off switch.
+Remove dashboard and provider tokens, sensitive URLs, victim data, internal addresses and deployment details.
 
-For geolocation, a local MMDB avoids external geo lookups. Disable both HTTP geo flags for that use case. Allowing plaintext ip-api lookups exposes queried IPs on the network path. Embedded dashboard assets do not require a CDN, but that does not make all application activity offline.
+## Reporting a vulnerability
 
-## Report a vulnerability privately
-
-Follow the repository's [Security Policy](https://github.com/hett-patell/ShardLure/blob/main/SECURITY.md). Do not open a public issue containing a security exploit, credentials, or captured private data before coordinated disclosure.
-
-Sources: [authentication and bind checks](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/web/server.go), [same-origin check](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/web/same_origin.go), [capture fetcher](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/capture/fetch.go).
+Follow the [Security Policy](https://github.com/hett-patell/ShardLure/blob/main/SECURITY.md). Do not open a public issue containing an exploit, credentials or captured private data.

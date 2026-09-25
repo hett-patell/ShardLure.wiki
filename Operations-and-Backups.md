@@ -1,84 +1,140 @@
 # Operations and backups
 
-The database, evidence files, and original source logs together form the collection. Replacing a binary is not permission to rebuild, purge, or overwrite that collection.
+The collection is the database, the evidence store and Cowrie's own logs, downloads and TTY files. Replacing the binary never requires rebuilding, purging or overwriting any of them.
 
-## Know the actual deployment
+## Know the deployment
 
 ```bash
 shardlure version
 sudo systemctl cat shardlure-live.service cowrie.service
-sudo systemctl show shardlure-live.service cowrie.service \
-  -p User -p Group -p MainPID -p ActiveState -p NRestarts
+sudo systemctl show shardlure-live.service cowrie.service -p User -p ActiveState -p NRestarts
 sudo ss -ltnp
 df -h /var/lib/shardlure
 ```
 
-Typical locations are listed below. Custom installs may differ; use the configuration and unit definitions as evidence.
+Typical installer layout:
 
-| Item | Typical location |
+| Item | Location |
 | --- | --- |
-| Application executable | `/usr/local/bin/shardlure` |
-| Configuration | `/var/lib/shardlure/shardlure.yaml` |
-| Database | `/var/lib/shardlure/shardlure.db` |
-| Captured evidence | `/var/lib/shardlure/evidence/` |
-| Cowrie checkout | `/var/lib/shardlure/cowrie/` |
-| Cowrie JSON/text logs | `cowrie/var/log/cowrie/` under the data directory |
-| Cowrie downloads and TTY originals | `cowrie/var/lib/cowrie/downloads/` and `cowrie/var/lib/cowrie/tty/` |
+| Binary | `/usr/local/bin/shardlure` |
+| Config | `/var/lib/shardlure/shardlure.yaml` (`root:shardlure 0640`) |
+| Database | `/var/lib/shardlure/shardlure.db` (owned by `shardlure`, `0600`) |
+| Evidence | `/var/lib/shardlure/evidence/` |
+| Cowrie | `/var/lib/shardlure/cowrie/` (logs in `var/log/cowrie/`, downloads and TTY in `var/lib/cowrie/`) |
 
-Fresh installers can run ShardLure as a dedicated service account, while older deployments may still run it as root. Preserve the actual user/group and permissions during a scoped upgrade; do not make evidence world-readable to resolve a permission problem.
-
-## Take a consistent database backup
-
-SQLite's backup facility creates a consistent snapshot while respecting database locking. Do not copy only the main `.db` file from a live WAL-mode database or delete its `-wal`/`-shm` files to “unlock” it.
-
-This example requires the `sqlite3` command and the default database path. It creates a new, protected destination:
+On hosts installed by v2.8.0, `shardlure-live` runs as `shardlure` and Cowrie runs as `cowrie`. Hosts upgraded from v2.7.x keep running the service as root. Run maintenance CLI commands as the account that owns the database; any other account, root included, is refused with `database ownership mismatch`. The examples below detect it:
 
 ```bash
-SHARDLURE_BACKUP_DIR="/var/lib/shardlure/backups/$(date -u +%Y%m%dT%H%M%SZ)"
-sudo test ! -e "$SHARDLURE_BACKUP_DIR" && \
-  sudo install -d -m 0700 "$SHARDLURE_BACKUP_DIR" && \
-  sudo sqlite3 -readonly /var/lib/shardlure/shardlure.db \
-    ".backup '$SHARDLURE_BACKUP_DIR/shardlure.db'" && \
-  sudo chmod 0600 "$SHARDLURE_BACKUP_DIR/shardlure.db" && \
-  sudo sqlite3 -readonly "$SHARDLURE_BACKUP_DIR/shardlure.db" 'PRAGMA quick_check;'
+SVC=$(systemctl show -p User --value shardlure-live); SVC=${SVC:-root}
 ```
 
-Expect `ok`. On any error, stop and investigate rather than treating the backup as verified.
+The data directory must be on ext4, XFS, Btrfs, tmpfs or overlayfs. On other filesystems, capture, backups and readiness report an unsupported-filesystem error.
 
-Also save the executable, configuration, environment files, systemd units/drop-ins, and customized Cowrie files. Back up evidence and original logs/downloads/TTY files separately. A database snapshot alone cannot restore missing payload bytes.
+## Backups
 
-For a mutually consistent database-and-files recovery point, coordinate filesystem snapshots or quiesce relevant writers. Cowrie can keep logging while ShardLure is stopped, but an archive of changing logs is not an atomic point-in-time snapshot. Stopping Cowrie interrupts sessions: plan that explicitly. Protect archives as sensitive and potentially malicious content.
+Use `shardlure backup`. It takes a consistent snapshot while collection keeps running, and it never migrates the live database.
 
-## Data-preserving upgrade checklist
+```bash
+# One-time: a destination the service account owns, under root-owned parents.
+sudo install -d -o "$SVC" -g "$SVC" -m 0700 /var/backups/shardlure
 
-1. Record the old version/commit, service configuration, disk space, row counts, latest event, and evidence inventory. Inventory customized Cowrie changes as its owning user.
-2. Make and verify the backup set. Keep it outside any temporary directory scheduled for cleanup.
-3. Check retention **before restarting**. Live mode runs maintenance immediately, so old events/files can disappear even when the schema migration is correct.
-4. Rehearse the new binary's migration on a disposable database copy, using a separate data directory. Disable capture and external providers; never point a rehearsal at live evidence paths.
-5. Verify architecture and checksums. Stop the live application, take a final consistent snapshot if needed, and replace the executable atomically while retaining the previous one.
-6. Apply only reviewed, compatible Cowrie patches. Preserve unrelated local changes and back up targets first. Restart Cowrie only if a loaded-code change requires it.
-7. Start ShardLure and wait for an actual HTTP response, not just `systemctl is-active`.
-8. Verify database integrity, preserved baseline records, evidence checksums, saved settings and submission ledgers, advancing ingestion, bounded API behavior, and service restart counts.
-9. Remove only explicitly identified obsolete backups after the checks pass. Keep at least one verified rollback set.
+sudo -u "$SVC" shardlure -config /var/lib/shardlure/shardlure.yaml \
+  backup create --output /var/backups/shardlure/$(date -u +%Y%m%dT%H%M%SZ)
+sudo -u "$SVC" shardlure backup verify --input /var/backups/shardlure/<bundle>
+```
 
-Use [Development and contributing](Development-and-Contributing) for build/test commands. Transfer Go/Python sources through the project's tar-over-SSH workflow, not direct `scp`.
+**What a bundle holds:**
 
-## Retention is an explicit deletion policy
+- A SQLite snapshot taken through the online backup API (safe on a live WAL database).
+- The config exactly as it was parsed.
+- Referenced evidence files, and Cowrie logs, downloads and TTY files.
+- A `manifest.json` with every file's SHA-256 and size.
+- Any files you add with `--include-file`.
 
-The default is 90 days. The live daemon runs retention once at startup and every 24 hours thereafter. The sweep can remove expired telemetry, cache rows, artifact records, unreferenced evidence files, and aged Cowrie source captures. Submission ledgers are retained independently.
+Bundles contain attacker passwords, payloads and possibly API keys. Treat them like the database.
 
-If preserving every current record during a maintenance window is required, use a deliberate configuration with `retention_days: 0` before launching that process. Record how and when the normal policy will be restored. Removing a temporary systemd override or reloading systemd does **not** change configuration already loaded by a running Go process; a later restart can reactivate the saved retention policy.
+**Guarantees:**
 
-Do not leave retention disabled indefinitely without disk monitoring and an agreed preservation policy.
+- Directories are `0700` and files `0600`.
+- The manifest is format v1, capped at 64 MiB and 1,000,000 entries.
+- Every operation has a 30-minute default timeout (`--timeout`).
+- A bundle is staged under an `.incomplete` name and published only after every write and `fsync` succeeds. On failure, the command prints where the incomplete material was kept and doesn't report success.
+- No backup command ever deletes old bundles, evidence or incomplete output.
 
-## Rollback without losing new telemetry
+**The destination is refused unless:**
 
-An executable rollback and a database restore are different actions. Check schema compatibility before using an older executable. Do not restore a pre-upgrade database over a running service or discard post-snapshot records.
+- it does not exist yet;
+- its parent is owned by the running account and not group- or world-writable, or is a root- or self-owned sticky directory;
+- **every ancestor** is owned by root or by the running account, and none is group- or world-writable without the sticky bit;
+- it is outside the evidence directory, the Cowrie downloads and TTY directories, and the Cowrie log directory;
+- it is on a supported filesystem with room for the database, its WAL and 16 MiB.
 
-Before any data restore, stop affected writers, preserve a new consistent copy of the current state, account for records collected since the backup, and retain source logs/evidence needed for recovery. Do not use `ingest --replace` as a shortcut.
+Example: an output under `/srv` fails if `/srv` is owned by another non-root user such as `ubuntu`. A root-owned mount point (a bind mount, for instance) with a service-owned `0700` subdirectory works. These refusals surface as `backup: filesystem or database operation failed`.
 
-## Old-backup cleanup
+## Restore
 
-Inventory exact paths, sizes, timestamps, and types. Confirm none is the active executable/database, current config, MMDB, evidence, source logs, or administrative SSH rollback material. Verify the new rollback first. Delete only those confirmed backup paths, and record what was removed. Deletion of old snapshots is permanent unless another copy exists.
+```bash
+# The restored directory must end up owned by the service account, so restore
+# as that account into a parent it owns.
+sudo install -d -o "$SVC" -g "$SVC" -m 0700 /var/lib/shardlure-restore
+sudo -u "$SVC" shardlure backup restore --input <bundle> --to /var/lib/shardlure-restore/data --dry-run
+sudo -u "$SVC" shardlure backup restore --input <bundle> --to /var/lib/shardlure-restore/data
+```
 
-Sources: [SQLite backup documentation](https://www.sqlite.org/backup.html), [retention implementation](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/store/sqlite.go), [source-file retention](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/internal/capture/runner.go), [live lifecycle](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/cmd/shardlure/main.go).
+- The `--to` directory must not exist. Restore never overwrites.
+- It re-checks every hash and remaps evidence paths into the new directory.
+- It resets Cowrie file cursors, so a later replay deduplicates instead of duplicating history.
+- It writes `shardlure.recovery.yaml` (the original config with paths rebased, `capture.enabled: false`, `quarantine_fetch: false` and `retention_days: 0`) and `recovery-report.json` (table counts and every transformation).
+- Settings, annotations and submission ledgers in the database are kept unchanged.
+- **Nothing is activated.** Review the report, point a service or a `web` process at the recovery config, then re-enable capture and retention yourself.
+
+Rolling back an upgrade means restoring the pre-upgrade bundle into a new directory and pointing the old binary at it. The schema migrates on first start, so don't run an older binary against an upgraded database. See [Upgrading](Upgrading).
+
+## Health and metrics
+
+| Endpoint | Meaning |
+| --- | --- |
+| `/healthz` | `200` while the process is up, including during startup (the `reason` field shows the phase); `503` once it is draining for shutdown |
+| `/readyz` | `200 {"status":"ok","reason":"ready"}` once startup is finished, samples are fresh and storage has room. Otherwise `503` with a reason: `starting`, `draining`, `sample_unavailable`, `database_unavailable`, `data_unavailable`, `evidence_unavailable`, `low_space`, `worker_unavailable` or `worker_stalled`. |
+| `/metrics` | Prometheus text: worker state, queue depths, checkpoints, disk space and outbound counts, with fixed label sets |
+
+- **Access** follows the `/debug/*` rule. With `SHARDLURE_DASH_TOKEN` set, send the token in a header (`?token=` is refused). Without a token, only **loopback** peers are answered.
+- **Token-less proxies are refused.** A trusted reverse proxy gets `403` without a token.
+- **Sampling.** Health is sampled every 5 s (1 s budget). Readiness fails if the newest sample is older than 15 s. Expensive gauges refresh once a minute.
+- **Disk threshold.** `observability.min_free_bytes` (default 256 MiB) sets the free-space floor. `0` disables this check.
+
+For a Tailscale-only bind, check readiness from the host with a loopback source address:
+
+```bash
+curl -s http://127.0.0.1:8080/readyz                                   # loopback bind
+curl -s --interface 127.0.0.1 http://<tailscale-ip>:8080/readyz        # tailscale bind
+curl -s -H "Authorization: Bearer $TOKEN" http://<addr>:8080/metrics   # with a token
+```
+
+## Startup on large databases
+
+- The listener binds first. Then `live` seeds 30 days of journal history, backfills rotated Cowrie logs and runs one capture pass.
+- Until that finishes, app pages and APIs answer `503` (`Retry-After: 1`) and `/readyz` reports `starting`. This takes about a minute on a 1.75M-event database.
+- After an upgrade, legacy timestamps and ledger keys are converted in the background in bounded batches while collection continues.
+- The first dashboard load after a restart is slow on very large databases. This is a known limitation, and later loads are served from cache.
+- `systemctl is-active` is not proof of health. Wait for `/readyz` to return `200`.
+
+## Retention
+
+`retention_days` (default 90) controls deletion. `0` disables it.
+
+- `live` purges **at startup** (right after the initial seed) and then every 24 h. `web` never purges. A restart with a shorter retention deletes data right away.
+- Events are deleted in 5000-row chunks, each in its own transaction, so ingest isn't stalled.
+- Expired enrichment and payload-intel cache rows, artifacts, TTY records and aged Cowrie source files are removed as well.
+- Evidence files are deleted only inside the configured evidence directory (`capture.evidence_dir`, default `data_dir/evidence`). A path stored in the database never authorizes a delete outside it. On an unsupported filesystem, retention stops at the first file it cannot delete safely.
+- **Orphan actors** are then removed: actors with no surviving events. Three conditions must all hold: `last_seen` older than the cutoff, no events left, and no operator campaign or note. Annotated actors are kept.
+- Submission ledgers (MalwareBazaar, URLhaus, ThreatFox, AbuseIPDB) are dedup records and are never purged.
+- A purge refuses to run if it finds an event with an unparseable timestamp. Nothing is deleted in that case.
+
+To preserve everything during a maintenance window, set `retention_days: 0` **before** starting the process. A running process keeps the value it loaded. Restoring the normal value later deletes whatever aged out in the meantime.
+
+## Upgrades
+
+See [Upgrading](Upgrading) for the binary-only upgrade: checksum, backup with the new binary, swap, restart, verify. Installers refuse existing installs by design.
+
+Never `scp` Go or Python sources to a host: the transfer can corrupt them into UTF-16/NUL bytes. Use `make deploy`, which uses tar over SSH (see [Development and contributing](Development-and-Contributing)).

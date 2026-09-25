@@ -1,48 +1,90 @@
 # Reliability notes
 
-## Version boundary
+What v2.8.0 changes about correctness and durability, and what it deliberately does not do. For the upgrade procedure itself, see [Upgrading](Upgrading).
 
-As checked on September 21, 2026:
+## Schema ladder
 
-| Reference | Meaning |
+Migrations are one linear ladder, **v1 → v24**. Each step is guarded and recorded in `schema_migrations`, and runs automatically when any command except `version` or `backup` opens the database. v2.7.x databases are at **v18**, and v2.8.0 brings them to **v24** on first start. Schema numbers are not release numbers.
+
+Most early steps are index tuning. The later feature steps:
+
+| Version | Change |
 | --- | --- |
-| `v2.7.0`, published September 7, 2026 | Latest published release checked for this Wiki |
-| `fix/reliability` at `e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d` | Unreleased source baseline documented here |
-| SQLite schema v21 | Database schema reached by that source baseline; not an application release number |
+| v16 | Session side channels (HASSH, duration, arch, TTY bindings) |
+| v17 | Artifact retry state: lease-based claiming, 5-attempt budget |
+| v18 | `actors.flags` event-mix bitmask, so ingest folds new events instead of re-scanning history |
+| v19 | Capture evidence timestamps and leases (artifact provenance repaired in the background) |
+| v20 | `events.ts_unix_ns`: exact nanosecond event time |
+| v21 | Partial index over events not yet converted to v20 time |
+| v22 | Canonical time keys for the MalwareBazaar, URLhaus and ThreatFox submission ledgers. Triggers invalidate a key if an older writer changes the raw time. |
+| v23 | Durable journal-summary derivation state |
+| v24 | Durable file-capture jobs with fenced leases |
 
-Do not describe the reliability branch as a published v2.7.1 release or assume downloading v2.7.0 includes later fixes. Check both the binary's `version` output and the Git commit/build provenance.
+Running an older binary against a migrated database is unsupported. The old binary does not refuse, but it ignores the newer columns and jobs. Roll back by restoring a pre-upgrade backup into a new directory (see [Operations and backups](Operations-and-Backups#restore)).
 
-## Review-remediation changes at e0bbe7b
+## What v2.8.0 adds
 
-| Area | Corrected behavior | Operator significance |
-| --- | --- | --- |
-| Event deduplication | Historical trimmed and fixed-width timestamp forms are matched together, including chunk boundaries | Reduces duplicate ingestion during mixed-format migration/backfill |
-| Artifact backfill transactions | Repairs and cursor advancement commit together in bounded batches | Interrupted repair cannot silently skip its uncommitted work |
-| Artifact leases/outcomes | Modern leases and completed capture state survive legacy repair | Backfill must not invalidate an active worker or overwrite a valid result |
-| Retention | Artifact expiry follows observation recency rather than immutable initial provenance | Recently observed evidence is not removed merely because its first observation is old |
-| Cowrie SFTP permissions | Finalized captures, including retained duplicate destinations, normalize to `0640` | The capture reader can use Cowrie group access without execute/world access |
-| Legacy repair coverage | A fresh repair cursor revisits rows previously passed by the old cursor | Previously touched legacy rows can receive the missing provenance repair |
-| Mixed timestamp ordering | Exact timestamp handling replaces coarse legacy ordering | Boundary/window/latest-event reads preserve subsecond ordering |
-| Query bounds and indexes | Schema v21 adds a partial legacy-timestamp index; capped and scoped reads retain appropriate index paths | Avoids unnecessary large scans/materialization while old timestamps are converted |
-| ThreatFox partial success | Durable earlier successes remain counted when later work fails or is cancelled | A partial batch failure does not erase successful IOC submissions |
-| Tailscale service preflight | Generated preflight uses the resolved executable path with systemd-safe quoting | Startup does not depend on an assumed binary location or unsafe shell interpolation |
+**Exact event time (v20–v21).**
 
-These entries summarize related changes; they are not independent guarantees that every historical inconsistency has been repaired.
+- New events store an exact nanosecond timestamp.
+- The migration itself is schema-only, so startup never rewrites the events table.
+- Legacy rows are converted after startup by a background worker. It works in bounded transactions with a durable ID cursor, and the v21 partial index shrinks as it goes.
+- Until conversion finishes, readers merge converted and legacy rows with an exact parser. Windows, "latest event" and ordering stay subsecond-correct during the transition.
+- Malformed legacy rows are skipped and logged without blocking later rows.
 
-## What the update does not do
+**Ledger time keys (v22).**
 
-- It does not infer missing evidence or reconstruct already-deleted provenance.
-- It does not automatically remove historical duplicate events as a speculative cleanup.
-- It does not bypass provider eligibility, authentication, or external account restrictions.
-- It does not stop configured retention from deleting expired data on a subsequent live startup.
-- It does not make a cross-build, passing mock-provider suite, or service `active` state equivalent to a complete production verification.
+- Submission ledgers keep their original records.
+- Ordering keys are repaired in bounded background batches.
+- Deduplication and "already submitted" checks compare exact instants.
 
-## Validation and rollout expectations
+**Durable journal summaries (v23).**
 
-The source remediation was checked with ordinary/race Go tests, vet, installer/release tests, Cowrie patch checks, builds, and dashboard smoke tests. The ARM rollout also exercised isolated ARM-native store/web/URLhaus/ThreatFox suites, a disposable migration, inert deployed-code SFTP cases, live read-only APIs, database integrity, and baseline-data/evidence preservation.
+- Journal actor profiles are derived incrementally with durable state, so one failing actor no longer blocks the rest.
+- Profiles written before v23 show as `unknown_history`. They are never certified from partial retained data.
 
-Those are observations about this tested snapshot and rollout, not a promise of future provider availability or all deployment configurations. No actual public intelligence submission was used as a deployment test.
+**Durable file capture (v24).**
 
-Use a fresh backup and repeat the checks relevant to your environment. A binary upgrade does not automatically patch or restart a separately installed Cowrie process. See [Operations and backups](Operations-and-Backups).
+- Every Cowrie download is archived through a persistent job with a fenced lease, not only the newest 200.
+- Interrupted or failed jobs resume after a restart.
+- Quarantine-fetch retries keep their 5-attempt budget.
 
-Sources: [remediation commit](https://github.com/hett-patell/ShardLure/commit/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d), [implementation/verification notes](https://github.com/hett-patell/ShardLure/blob/e0bbe7b0bf6a3c64ce862bb9fe4ee4a46a79bc7d/docs/superpowers/plans/2026-09-21-review-remediation.md), [release v2.7.0](https://github.com/hett-patell/ShardLure/releases/tag/v2.7.0).
+**Cancellable lifecycle.**
+
+- The signal context exists before the config and store open, so Ctrl+C or SIGTERM during startup is honoured.
+- The listener binds before seeding. App APIs return `503` while starting or draining, and `/readyz` says why.
+- Every worker is joined before the store closes.
+- The journal tail restarts after a failure and catches up the last 5 minutes, instead of dying silently.
+
+**Health endpoints.** `/healthz`, `/readyz` and `/metrics` read fixed monitor snapshots (see [Operations and backups](Operations-and-Backups#health-and-metrics)).
+
+**Safe file access (`safefile`).**
+
+- Evidence and backups are opened through pinned descriptors (`openat2`, falling back to `openat` under a systemd seccomp filter).
+- Symlinks, hardlinks, mount crossings and ancestors writable by other accounts are rejected.
+- Publication uses no-replace renames plus `fsync`.
+- Only ext4, XFS, Btrfs, tmpfs and overlayfs are accepted. Anything else fails with an unsupported-filesystem error instead of risking an overwrite.
+
+**Database ownership.** The store refuses a database that is not owned by the opening account, or whose directory is group- or world-writable (`unsafe database path` / `database ownership mismatch`).
+
+**Backup and restore.** Verified, owner-only bundles. Restore targets only a new directory, and nothing is ever activated or deleted.
+
+**Installers.**
+
+- SSH changes are transactional with rollback.
+- Installers record what they create and refuse customized or unrecognized resources.
+- They refuse active services, so an existing host is upgraded by replacing the binary.
+
+## What it does not do
+
+- It does not recreate evidence, events or provenance that retention or earlier bugs already removed.
+- It does not deduplicate historical events speculatively.
+- It does not stop retention from deleting expired data on the next `live` start.
+- It does not patch or restart Cowrie. A binary upgrade leaves Cowrie, `cowrie.cfg`, sshd, the firewall and your drop-ins as they were.
+- It does not relax any outbound vetting gate or provider requirement.
+- An `active` unit is not proof of health. Check `/readyz`, restart counts and ingest progress.
+
+## Known limitations
+
+- Data must live on ext4, XFS, Btrfs, tmpfs or overlayfs.
+- The first dashboard load after a restart is slow on very large databases.
