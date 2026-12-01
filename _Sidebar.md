@@ -9,6 +9,7 @@
 **Use and operate**
 
 - [Dashboard and investigations](Dashboard-and-Investigations)
+- [Research and measurement](Research-and-Measurement)
 - [Command-line reference](Command-Line-Reference)
 - [Threat intelligence](Threat-Intelligence)
 - [Operations and backups](Operations-and-Backups)

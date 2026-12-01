@@ -4,15 +4,16 @@ ShardLure serves two web dashboards and a terminal UI over the same SQLite datab
 
 | View | Route | Use |
 | --- | --- | --- |
-| Globe | `/` (`index.html`) | Ambient monitoring: live feed, summary counts, threat level, top source IPs, attack arcs on a Cobe globe, Cowrie status |
-| Analyst console | `/intel` (`intel.html`) | Investigation and sharing, in four tabs |
+| Globe | `/` (`index.html`) | Ambient monitoring: live feed, summary counts, source IPs, attack arcs, Cowrie status and sensor activity |
+| Analyst console | `/intel` (`intel.html`) | Investigation and sharing; the Research tab requires a research-enabled build |
 | TUI | `shardlure dashboard` | Forensic terminal view of actors, events and actor detail |
 
 ## Analyst console tabs
 
-- **Overview:** threat level, attack geography, top credentials, brute-force radar, 72h activity heatmap by event kind, event-kind / playbook / intent / source distributions, threat actors, recent commands, live payload capture, live attack timeline.
+- **Overview:** sensor activity, attack geography, top credentials, brute-force radar, 72h activity heatmap by event kind, event-kind / playbook / intent / source distributions, threat actors, recent commands, live payload capture, live attack timeline.
 - **Blue Team:** MITRE ATT&CK coverage, Cowrie session play-by-play, IOC export (list, CSV, STIX 2.1), suggested AbuseIPDB reports, URLhaus URL sharing, ThreatFox IOC sharing, threat-intel enrichment.
 - **Red Team:** TTP harvesting, payload library, credential wordlists, infrastructure pivoting graph, proxy targets (forwarding attempts), attack replay/synthesis, obfuscation analysis, pending uploads, MalwareBazaar sharing.
+- **Research** (research-enabled builds): [collector coverage, session outcomes, behavior changes, authentication waves, SSH key roles, decoy files and sensor comparison](Research-and-Measurement).
 - **Settings:** appearance, live status, provider API keys, AbuseIPDB reporting, MalwareBazaar sharing, URLhaus sharing, AbuseIPDB report history, geolocation, dashboard token. Saved values go to the database keystore and take effect without a restart.
 
 Every sharing panel shows the server-side `Vet` decision for each candidate, including the rejection reason, and the submit endpoints re-run the gate. See [Threat Intelligence](Threat-Intelligence).
