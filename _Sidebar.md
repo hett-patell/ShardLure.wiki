@@ -4,6 +4,7 @@
 - [Getting started](Getting-Started)
 - [Installation](Installation)
 - [Upgrading](Upgrading)
+- [v4 upgrade preview](V4-Upgrade-Preview)
 - [Configuration](Configuration)
 
 **Use and operate**
